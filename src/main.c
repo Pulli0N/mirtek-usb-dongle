@@ -383,6 +383,17 @@ int main(void) {
 
         if (rx_len && rx_idle >= 4) {
             uint8_t len = rx_len;
+
+            /* служебная команда ПК: A5 5A <канал> — переключить CHANNR */
+            if (len == 3 && rx_buf[0] == 0xA5 && rx_buf[1] == 0x5A) {
+                rx_len = 0;
+                cc_w(0x0A, rx_buf[2]);
+                uart_puts("CH=");
+                uart_hex(rx_buf[2]);
+                uart_puts("\r\n");
+                continue;
+            }
+
             memcpy(pkt, rx_buf, len);
             rx_len = 0;
 #if DIAG

@@ -2,13 +2,16 @@
 Опрос счётчика Миртек через донгл USB1101 (прошивка mirtek-bridge).
 
 Использование:
-    python mirtek_read.py 12345
-    python mirtek_read.py 12345 --port COM4 --raw
+    python mirtek_read.py NNNNN
+    python mirtek_read.py NNNNN --port COM4 --raw
+    python mirtek_read.py NNNNN --ch 20
+    python mirtek_read.py NNNNN --no-scan
 
 Скрипт:
-  * будит счётчик тремя широковещательными кадрами 0x01;
-  * запрашивает 0x1C (время), 0x05 (энергия), 0x2B (мгновенные),
-    0x10 (конфигурация), 0x30 (GetInfo);
+  * если канал не указан (--ch), ищет счётчик по сетке каналов Миртек
+    (каналы пульта +/-1) и фиксируется на первом, где счётчик ответил;
+  * будит счётчик широковещательными кадрами 0x01;
+  * запрашивает 0x05 (энергия), 0x2B (мгновенные), 0x30 (GetInfo);
   * печатает значения и, по ключу --raw, сырые кадры.
 """
 
@@ -26,6 +29,18 @@ import serial
 SYNC = b"\x73\x55"
 MASTER = b"\x09\xFF"          # адрес мастера, как у родного пульта
 CRC_POLY = 0xA9
+
+# Сетка каналов Миртек: каналы родного пульта +/-1 (фильтр CC1101 шириной
+# ~80 кГц захватывает соседний канал).
+GRID_CHANNELS = [
+    13, 21, 28, 104, 116, 135, 150, 174, 190, 207, 229, 232, 236, 242, 246,
+]
+# Сначала пробуем типовые каналы (22 — заводской, 20 — наш счётчик),
+# затем всю сетку +/-1 без повторов.
+DEFAULT_CHANNELS = []
+for _ch in [22, 20] + [c + d for c in GRID_CHANNELS for d in (-1, 0, 1)]:
+    if _ch not in DEFAULT_CHANNELS:
+        DEFAULT_CHANNELS.append(_ch)
 
 
 def crc8(data: bytes) -> int:
@@ -115,6 +130,25 @@ class Meter:
     def close(self):
         self.ser.close()
 
+    def set_channel(self, ch: int) -> None:
+        """Переключить CHANNR донгла (команда прошивки A5 5A <канал>)."""
+        self.ser.reset_input_buffer()
+        self.ser.write(bytes([0xA5, 0x5A, ch & 0xFF]))
+        deadline = time.time() + 0.25
+        resp = bytearray()
+        while time.time() < deadline:
+            d = self.ser.read(64)
+            if d:
+                resp.extend(d)
+                if b"CH=" in resp:
+                    break
+            else:
+                time.sleep(0.01)
+        if b"CH=" not in resp:
+            raise RuntimeError(
+                "донгл не ответил на команду канала (нужна прошивка с A5 5A)")
+        self.ser.reset_input_buffer()
+
     def _read_frame(self, timeout: float):
         deadline = time.time() + timeout
         buf = bytearray()
@@ -122,17 +156,39 @@ class Meter:
             chunk = self.ser.read(256)
             if chunk:
                 buf.extend(chunk)
-                plain = unescape(bytes(buf))
-                while len(plain) >= 3 and plain[0] == 0x73 and plain[1] == 0x55:
-                    total = 15 + (plain[2] & 0x1F)
-                    if len(plain) >= total:
-                        frame = bytes(plain[:total])
-                        rest = unescape(bytes(buf))
-                        # оставляем хвост на следующий вызов (просто отбрасываем)
-                        return frame
-                    break
+                start = buf.find(SYNC)
+                if start > 0:
+                    del buf[:start]
+                if start >= 0:
+                    plain = unescape(bytes(buf))
+                    if len(plain) >= 3 and plain[:2] == SYNC:
+                        total = 15 + (plain[2] & 0x1F)
+                        if len(plain) >= total:
+                            return bytes(plain[:total])
             else:
                 time.sleep(0.02)
+        return None
+
+    def _is_target(self, frame: bytes) -> bool:
+        # В ответе адрес счётчика стоит в байтах 6-7 (в запросе — 4-5).
+        lo, hi = self.addr & 0xFF, (self.addr >> 8) & 0xFF
+        return ((frame[4] == lo and frame[5] == hi) or
+                (frame[6] == lo and frame[7] == hi))
+
+    def find_channel(self, channels=None, dwell: float = 0.35):
+        """Найти канал счётчика: пинг 0x01 по списку каналов."""
+        for ch in (channels or DEFAULT_CHANNELS):
+            self.set_channel(ch)
+            # широковещательное пробуждение + адресный пинг
+            self.ser.write(build(0x01, 0xFFFF))
+            time.sleep(0.05)
+            self.ser.reset_input_buffer()
+            self.ser.write(build(0x01, self.addr))
+            deadline = time.time() + dwell
+            while time.time() < deadline:
+                frame = self._read_frame(max(0.02, deadline - time.time()))
+                if frame and frame[8] == 0x01 and self._is_target(frame):
+                    return ch
         return None
 
     def send(self, cmd, data=b"", wait=1.6):
@@ -201,11 +257,22 @@ def main():
     ap.add_argument("address", type=int, help="номер счётчика (5 цифр, например 12345)")
     ap.add_argument("--port", default="COM4", help="COM-порт донгла (по умолчанию COM4)")
     ap.add_argument("--raw", action="store_true", help="печатать сырые кадры")
+    ap.add_argument("--ch", type=int, default=None, help="канал (без автопоиска)")
+    ap.add_argument("--no-scan", action="store_true", help="не искать канал, использовать текущий")
     args = ap.parse_args()
 
     m = Meter(args.port, args.address, raw=args.raw)
     try:
         print(f"Счётчик {args.address}, порт {args.port}")
+        if args.ch is not None:
+            m.set_channel(args.ch)
+            print(f"Канал: {args.ch}")
+        elif not args.no_scan:
+            ch = m.find_channel()
+            if ch is None:
+                print("Счётчик не найден ни на одном канале сетки")
+                return 1
+            print(f"Канал: {ch}")
         m.wake()
 
         frame = m.request(0x05, b"\x00")
